@@ -43,6 +43,13 @@ typedef struct {
 
 typedef struct {
     uint32_t pixels_evaluated;
+    uint32_t provisional_peaks;
+    uint32_t exact_scores_evaluated;
+    uint32_t setup_cycles;
+    uint32_t extrema_cycles;
+    uint32_t sparse_cycles;
+    uint32_t exact_cycles;
+    uint32_t nms_cycles;
     uint32_t threshold_hits;
     uint32_t populated_cells;
     uint32_t workspace_peak_bytes;

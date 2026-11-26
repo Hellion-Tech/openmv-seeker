@@ -30,6 +30,7 @@ ifeq ($(TARGET),OPENMV_N6)
 OMV_SEEKER_V7_MOD_DIR := $(OMV_MOD_DIR)/seeker_v7
 SRC_USERMOD += $(wildcard $(OMV_SEEKER_V7_MOD_DIR)/*.c)
 CFLAGS_USERMOD += -I$(OMV_SEEKER_V7_MOD_DIR)
+CFLAGS_USERMOD += -DSEEKER_V7_PROFILE_CYCLES
 endif
 
 # Add OpenMV port-specific modules.

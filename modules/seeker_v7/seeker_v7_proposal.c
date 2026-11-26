@@ -4,12 +4,14 @@
 #include <stdbool.h>
 #include <string.h>
 
-#if defined(__ARM_FEATURE_MVE)
-#include <arm_mve.h>
+#if defined(SEEKER_V7_PROFILE_CYCLES)
+#include "omv_cycles.h"
 #endif
 
 #define SEEKER_V7_ALIGNMENT 8u
 #define SEEKER_V7_MAX_SCORE_Z2_Q8 (32u << SEEKER_V7_SCORE_Q_BITS)
+#define SEEKER_V7_POLARITIES 2u
+#define SEEKER_V7_SPARSE_NOISE_WEIGHT 1224u
 
 typedef struct {
     uint8_t *cursor;
@@ -17,27 +19,54 @@ typedef struct {
 } workspace_cursor_t;
 
 typedef struct {
+    uint16_t minimum_x_px;
+    uint16_t minimum_y_px;
+    uint16_t maximum_x_px;
+    uint16_t maximum_y_px;
+    uint8_t minimum_value;
+    uint8_t maximum_value;
+    uint8_t minimum_tied;
+    uint8_t maximum_tied;
+} cell_extrema_t;
+
+typedef struct {
+    uint16_t x_px;
+    uint16_t y_px;
+    uint16_t cheap_score;
+    uint8_t core_diameter_px;
+    uint8_t scale_index;
+    int8_t polarity;
+} sparse_candidate_t;
+
+typedef struct {
     seeker_v7_candidate_t *cell_peaks;
-    uint32_t *outer_row_sums;
-    uint32_t *outer_row_square_sums;
-    uint32_t *core_row_sums;
-    uint32_t *core_row_square_sums;
-    uint32_t *core_delay_sums;
-    uint32_t *core_delay_square_sums;
-    uint32_t *outer_vertical_sums;
-    uint32_t *outer_vertical_square_sums;
-    uint32_t *core_vertical_sums;
-    uint32_t *core_vertical_square_sums;
-    uint32_t *row_prefix_sums;
-    uint32_t *row_prefix_square_sums;
+    cell_extrema_t *cell_extrema;
+    sparse_candidate_t *sparse_candidates;
     size_t cell_count;
+    size_t sparse_candidate_count;
     size_t payload_bytes;
     uint16_t cell_columns;
     uint16_t cell_rows;
-    uint16_t maximum_core_diameter_px;
-    uint16_t maximum_surround_diameter_px;
-    uint16_t maximum_delay_rows;
 } workspace_layout_t;
+
+static uint32_t profile_cycles_now(void)
+{
+#if defined(SEEKER_V7_PROFILE_CYCLES)
+    return omv_cycles_now();
+#else
+    return 0u;
+#endif
+}
+
+static void profile_cycles_finish(uint32_t *total_cycles, uint32_t started_cycles)
+{
+#if defined(SEEKER_V7_PROFILE_CYCLES)
+    *total_cycles += omv_cycles_now() - started_cycles;
+#else
+    (void)total_cycles;
+    (void)started_cycles;
+#endif
+}
 
 static bool size_add(size_t left, size_t right, size_t *result)
 {
@@ -91,7 +120,6 @@ static bool describe_workspace(
     workspace_layout_t *layout)
 {
     size_t total_bytes = 0u;
-    size_t row_items;
     uint8_t scale_index;
 
     if ((width_px == 0u) || (height_px == 0u) || (scales == NULL)
@@ -107,28 +135,10 @@ static bool describe_workspace(
 
     memset(layout, 0, sizeof(*layout));
     for (scale_index = 0u; scale_index < scale_count; ++scale_index) {
-        uint16_t delay_rows;
-        if (!valid_scale(&scales[scale_index])) {
+        if (!valid_scale(&scales[scale_index])
+            || (scales[scale_index].surround_diameter_px > width_px)
+            || (scales[scale_index].surround_diameter_px > height_px)) {
             return false;
-        }
-        if (scales[scale_index].surround_diameter_px > width_px
-            || scales[scale_index].surround_diameter_px > height_px) {
-            return false;
-        }
-        if (scales[scale_index].core_diameter_px
-            > layout->maximum_core_diameter_px) {
-            layout->maximum_core_diameter_px = scales[scale_index].core_diameter_px;
-        }
-        if (scales[scale_index].surround_diameter_px
-            > layout->maximum_surround_diameter_px) {
-            layout->maximum_surround_diameter_px
-                = scales[scale_index].surround_diameter_px;
-        }
-        delay_rows = (uint16_t)(
-            (scales[scale_index].surround_diameter_px
-             - scales[scale_index].core_diameter_px) / 2u + 1u);
-        if (delay_rows > layout->maximum_delay_rows) {
-            layout->maximum_delay_rows = delay_rows;
         }
     }
 
@@ -137,38 +147,15 @@ static bool describe_workspace(
     layout->cell_rows = (uint16_t)(
         ((uint32_t)height_px + config->cell_size_px - 1u) / config->cell_size_px);
     if (!size_multiply(layout->cell_columns, layout->cell_rows,
-                       &layout->cell_count)) {
-        return false;
-    }
-    if (!aligned_size_add(&total_bytes, layout->cell_count,
-                          sizeof(seeker_v7_candidate_t))) {
-        return false;
-    }
-
-    if (!size_multiply(layout->maximum_surround_diameter_px, width_px,
-                       &row_items)
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))) {
-        return false;
-    }
-    if (!size_multiply(layout->maximum_core_diameter_px, width_px, &row_items)
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))) {
-        return false;
-    }
-    if (!size_multiply(layout->maximum_delay_rows, width_px, &row_items)
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))
-        || !aligned_size_add(&total_bytes, row_items, sizeof(uint32_t))) {
-        return false;
-    }
-    for (scale_index = 0u; scale_index < 4u; ++scale_index) {
-        if (!aligned_size_add(&total_bytes, width_px, sizeof(uint32_t))) {
-            return false;
-        }
-    }
-    if (!aligned_size_add(&total_bytes, (size_t)width_px + 1u, sizeof(uint32_t))
-        || !aligned_size_add(&total_bytes, (size_t)width_px + 1u,
-                             sizeof(uint32_t))) {
+                       &layout->cell_count)
+        || !size_multiply(layout->cell_count, SEEKER_V7_POLARITIES,
+                          &layout->sparse_candidate_count)
+        || !aligned_size_add(&total_bytes, layout->cell_count,
+                             sizeof(seeker_v7_candidate_t))
+        || !aligned_size_add(&total_bytes, layout->cell_count,
+                             sizeof(cell_extrema_t))
+        || !aligned_size_add(&total_bytes, layout->sparse_candidate_count,
+                             sizeof(sparse_candidate_t))) {
         return false;
     }
     if (total_bytes > UINT32_MAX - (SEEKER_V7_ALIGNMENT - 1u)) {
@@ -202,163 +189,22 @@ static void *take_workspace(
 static bool assign_workspace(
     void *workspace,
     size_t workspace_bytes,
-    uint16_t width_px,
     workspace_layout_t *layout)
 {
-    workspace_cursor_t cursor;
-    size_t row_items;
+    workspace_cursor_t cursor = {
+        .cursor = (uint8_t *)workspace,
+        .remaining_bytes = workspace_bytes,
+    };
 
-    cursor.cursor = (uint8_t *)workspace;
-    cursor.remaining_bytes = workspace_bytes;
     layout->cell_peaks = (seeker_v7_candidate_t *)take_workspace(
         &cursor, layout->cell_count, sizeof(seeker_v7_candidate_t));
-    row_items = (size_t)layout->maximum_surround_diameter_px * width_px;
-    layout->outer_row_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    layout->outer_row_square_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    row_items = (size_t)layout->maximum_core_diameter_px * width_px;
-    layout->core_row_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    layout->core_row_square_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    row_items = (size_t)layout->maximum_delay_rows * width_px;
-    layout->core_delay_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    layout->core_delay_square_sums = (uint32_t *)take_workspace(
-        &cursor, row_items, sizeof(uint32_t));
-    layout->outer_vertical_sums = (uint32_t *)take_workspace(
-        &cursor, width_px, sizeof(uint32_t));
-    layout->outer_vertical_square_sums = (uint32_t *)take_workspace(
-        &cursor, width_px, sizeof(uint32_t));
-    layout->core_vertical_sums = (uint32_t *)take_workspace(
-        &cursor, width_px, sizeof(uint32_t));
-    layout->core_vertical_square_sums = (uint32_t *)take_workspace(
-        &cursor, width_px, sizeof(uint32_t));
-    layout->row_prefix_sums = (uint32_t *)take_workspace(
-        &cursor, (size_t)width_px + 1u, sizeof(uint32_t));
-    layout->row_prefix_square_sums = (uint32_t *)take_workspace(
-        &cursor, (size_t)width_px + 1u, sizeof(uint32_t));
-
+    layout->cell_extrema = (cell_extrema_t *)take_workspace(
+        &cursor, layout->cell_count, sizeof(cell_extrema_t));
+    layout->sparse_candidates = (sparse_candidate_t *)take_workspace(
+        &cursor, layout->sparse_candidate_count, sizeof(sparse_candidate_t));
     return (layout->cell_peaks != NULL)
-        && (layout->outer_row_sums != NULL)
-        && (layout->outer_row_square_sums != NULL)
-        && (layout->core_row_sums != NULL)
-        && (layout->core_row_square_sums != NULL)
-        && (layout->core_delay_sums != NULL)
-        && (layout->core_delay_square_sums != NULL)
-        && (layout->outer_vertical_sums != NULL)
-        && (layout->outer_vertical_square_sums != NULL)
-        && (layout->core_vertical_sums != NULL)
-        && (layout->core_vertical_square_sums != NULL)
-        && (layout->row_prefix_sums != NULL)
-        && (layout->row_prefix_square_sums != NULL);
-}
-
-static void build_row_prefix(
-    const uint8_t *row,
-    uint16_t width_px,
-    uint32_t *prefix_sums,
-    uint32_t *prefix_square_sums)
-{
-    uint16_t x_px;
-
-    prefix_sums[0] = 0u;
-    prefix_square_sums[0] = 0u;
-    for (x_px = 0u; x_px < width_px; ++x_px) {
-        uint32_t pixel = row[x_px];
-        prefix_sums[x_px + 1u] = prefix_sums[x_px] + pixel;
-        prefix_square_sums[x_px + 1u]
-            = prefix_square_sums[x_px] + pixel * pixel;
-    }
-}
-
-static void horizontal_box_from_prefix(
-    const uint32_t *prefix_sums,
-    const uint32_t *prefix_square_sums,
-    uint16_t width_px,
-    uint16_t diameter_px,
-    uint32_t *sums,
-    uint32_t *square_sums)
-{
-    const uint16_t radius_px = (uint16_t)(diameter_px / 2u);
-    uint16_t center_px = radius_px;
-    const uint16_t end_px = (uint16_t)(width_px - radius_px);
-
-    memset(sums, 0, (size_t)width_px * sizeof(*sums));
-    memset(square_sums, 0, (size_t)width_px * sizeof(*square_sums));
-#if defined(__ARM_FEATURE_MVE)
-    for (; (uint32_t)center_px + 4u <= end_px;
-         center_px = (uint16_t)(center_px + 4u)) {
-        uint16_t left_px = (uint16_t)(center_px - radius_px);
-        uint16_t right_px = (uint16_t)(center_px + radius_px + 1u);
-        vst1q_u32(sums + center_px,
-                  vsubq_u32(vld1q_u32(prefix_sums + right_px),
-                            vld1q_u32(prefix_sums + left_px)));
-        vst1q_u32(square_sums + center_px,
-                  vsubq_u32(vld1q_u32(prefix_square_sums + right_px),
-                            vld1q_u32(prefix_square_sums + left_px)));
-    }
-#endif
-    for (; center_px < end_px; ++center_px) {
-        uint16_t left_px = (uint16_t)(center_px - radius_px);
-        uint16_t right_px = (uint16_t)(center_px + radius_px + 1u);
-        sums[center_px] = prefix_sums[right_px] - prefix_sums[left_px];
-        square_sums[center_px]
-            = prefix_square_sums[right_px] - prefix_square_sums[left_px];
-    }
-}
-
-static void update_vertical_sums(
-    uint32_t *vertical_sums,
-    uint32_t *vertical_square_sums,
-    uint32_t *row_sums,
-    uint32_t *row_square_sums,
-    const uint32_t *prefix_sums,
-    const uint32_t *prefix_square_sums,
-    uint16_t width_px,
-    uint16_t diameter_px,
-    uint16_t row_index)
-{
-    size_t row_offset = (size_t)(row_index % diameter_px) * width_px;
-    uint32_t *slot_sums = row_sums + row_offset;
-    uint32_t *slot_square_sums = row_square_sums + row_offset;
-    uint16_t x_px = 0u;
-
-#if defined(__ARM_FEATURE_MVE)
-    for (; (uint32_t)x_px + 4u <= width_px; x_px = (uint16_t)(x_px + 4u)) {
-        uint32x4_t vertical = vld1q_u32(vertical_sums + x_px);
-        uint32x4_t vertical_square = vld1q_u32(vertical_square_sums + x_px);
-        vst1q_u32(vertical_sums + x_px,
-                  vsubq_u32(vertical, vld1q_u32(slot_sums + x_px)));
-        vst1q_u32(vertical_square_sums + x_px,
-                  vsubq_u32(vertical_square,
-                            vld1q_u32(slot_square_sums + x_px)));
-    }
-#endif
-    for (; x_px < width_px; ++x_px) {
-        vertical_sums[x_px] -= slot_sums[x_px];
-        vertical_square_sums[x_px] -= slot_square_sums[x_px];
-    }
-    horizontal_box_from_prefix(prefix_sums, prefix_square_sums,
-                               width_px, diameter_px,
-                               slot_sums, slot_square_sums);
-    x_px = 0u;
-#if defined(__ARM_FEATURE_MVE)
-    for (; (uint32_t)x_px + 4u <= width_px; x_px = (uint16_t)(x_px + 4u)) {
-        uint32x4_t vertical = vld1q_u32(vertical_sums + x_px);
-        uint32x4_t vertical_square = vld1q_u32(vertical_square_sums + x_px);
-        vst1q_u32(vertical_sums + x_px,
-                  vaddq_u32(vertical, vld1q_u32(slot_sums + x_px)));
-        vst1q_u32(vertical_square_sums + x_px,
-                  vaddq_u32(vertical_square,
-                            vld1q_u32(slot_square_sums + x_px)));
-    }
-#endif
-    for (; x_px < width_px; ++x_px) {
-        vertical_sums[x_px] += slot_sums[x_px];
-        vertical_square_sums[x_px] += slot_square_sums[x_px];
-    }
+        && (layout->cell_extrema != NULL)
+        && (layout->sparse_candidates != NULL);
 }
 
 static uint64_t square_u64(uint64_t value)
@@ -389,7 +235,301 @@ static bool candidate_is_better(
     return candidate->x_px < current->x_px;
 }
 
-static void score_scale(
+static void find_cell_extrema(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    const seeker_v7_config_t *config,
+    workspace_layout_t *layout,
+    seeker_v7_metrics_t *metrics)
+{
+    uint16_t cell_y;
+
+    for (cell_y = 0u; cell_y < layout->cell_rows; ++cell_y) {
+        uint16_t start_y_px = (uint16_t)(cell_y * config->cell_size_px);
+        uint16_t end_y_px = (uint16_t)(
+            (uint32_t)start_y_px + config->cell_size_px < height_px
+                ? start_y_px + config->cell_size_px : height_px);
+        uint16_t cell_x;
+
+        for (cell_x = 0u; cell_x < layout->cell_columns; ++cell_x) {
+            uint16_t start_x_px = (uint16_t)(cell_x * config->cell_size_px);
+            uint16_t end_x_px = (uint16_t)(
+                (uint32_t)start_x_px + config->cell_size_px < width_px
+                    ? start_x_px + config->cell_size_px : width_px);
+            uint8_t first_value = image[
+                (size_t)start_y_px * stride_bytes + start_x_px];
+            cell_extrema_t extrema = {
+                .minimum_x_px = start_x_px,
+                .minimum_y_px = start_y_px,
+                .maximum_x_px = start_x_px,
+                .maximum_y_px = start_y_px,
+                .minimum_value = first_value,
+                .maximum_value = first_value,
+                .minimum_tied = 0u,
+                .maximum_tied = 0u,
+            };
+            uint16_t y_px;
+
+            for (y_px = start_y_px; y_px < end_y_px; ++y_px) {
+                const uint8_t *row = image + (size_t)y_px * stride_bytes;
+                uint16_t x_px = start_x_px;
+
+                if (y_px == start_y_px) {
+                    ++x_px;
+                }
+                for (; x_px < end_x_px; ++x_px) {
+                    uint8_t value = row[x_px];
+
+                    if (value < extrema.minimum_value) {
+                        extrema.minimum_x_px = x_px;
+                        extrema.minimum_y_px = y_px;
+                        extrema.minimum_tied = 0u;
+                        extrema.minimum_value = value;
+                    } else if (value == extrema.minimum_value) {
+                        extrema.minimum_tied = 1u;
+                    }
+                    if (value > extrema.maximum_value) {
+                        extrema.maximum_x_px = x_px;
+                        extrema.maximum_y_px = y_px;
+                        extrema.maximum_tied = 0u;
+                        extrema.maximum_value = value;
+                    } else if (value == extrema.maximum_value) {
+                        extrema.maximum_tied = 1u;
+                    }
+                }
+            }
+            layout->cell_extrema[
+                (size_t)cell_y * layout->cell_columns + cell_x] = extrema;
+        }
+    }
+    metrics->pixels_evaluated = (uint32_t)width_px * height_px;
+    metrics->source_bytes_read += (uint32_t)width_px * height_px;
+}
+
+static void refine_equal_region(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    uint16_t seed_x_px,
+    uint16_t seed_y_px,
+    uint16_t radius_px,
+    uint8_t value,
+    uint16_t *center_x_px,
+    uint16_t *center_y_px,
+    seeker_v7_metrics_t *metrics)
+{
+    uint16_t start_x_px = seed_x_px > radius_px
+        ? (uint16_t)(seed_x_px - radius_px) : 0u;
+    uint16_t start_y_px = seed_y_px > radius_px
+        ? (uint16_t)(seed_y_px - radius_px) : 0u;
+    uint16_t end_x_px = (uint16_t)(
+        (uint32_t)seed_x_px + radius_px < width_px
+            ? seed_x_px + radius_px : width_px - 1u);
+    uint16_t end_y_px = (uint16_t)(
+        (uint32_t)seed_y_px + radius_px < height_px
+            ? seed_y_px + radius_px : height_px - 1u);
+    uint32_t x_sum_px = 0u;
+    uint32_t y_sum_px = 0u;
+    uint16_t count = 0u;
+    uint16_t y_px;
+
+    for (y_px = start_y_px; y_px <= end_y_px; ++y_px) {
+        const uint8_t *row = image + (size_t)y_px * stride_bytes;
+        uint16_t x_px;
+
+        for (x_px = start_x_px; x_px <= end_x_px; ++x_px) {
+            if (row[x_px] == value) {
+                x_sum_px += x_px;
+                y_sum_px += y_px;
+                ++count;
+            }
+            ++metrics->source_bytes_read;
+        }
+    }
+    *center_x_px = (uint16_t)((x_sum_px + count / 2u) / count);
+    *center_y_px = (uint16_t)((y_sum_px + count / 2u) / count);
+}
+
+static bool sparse_delta(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    uint16_t x_px,
+    uint16_t y_px,
+    uint16_t core_radius_px,
+    uint16_t surround_radius_px,
+    int32_t *delta,
+    seeker_v7_metrics_t *metrics)
+{
+    const uint8_t *core_top;
+    const uint8_t *middle;
+    const uint8_t *core_bottom;
+    const uint8_t *surround_top;
+    const uint8_t *surround_bottom;
+    uint32_t core_sum;
+    uint32_t surround_sum;
+
+    if ((x_px < surround_radius_px) || (y_px < surround_radius_px)
+        || ((uint32_t)x_px + surround_radius_px >= width_px)
+        || ((uint32_t)y_px + surround_radius_px >= height_px)) {
+        return false;
+    }
+    middle = image + (size_t)y_px * stride_bytes;
+    core_top = image + (size_t)(y_px - core_radius_px) * stride_bytes;
+    core_bottom = image + (size_t)(y_px + core_radius_px) * stride_bytes;
+    surround_top = image
+        + (size_t)(y_px - surround_radius_px) * stride_bytes;
+    surround_bottom = image
+        + (size_t)(y_px + surround_radius_px) * stride_bytes;
+    core_sum = middle[x_px]
+        + core_top[x_px - core_radius_px] + core_top[x_px]
+        + core_top[x_px + core_radius_px] + middle[x_px - core_radius_px]
+        + middle[x_px + core_radius_px]
+        + core_bottom[x_px - core_radius_px] + core_bottom[x_px]
+        + core_bottom[x_px + core_radius_px];
+    surround_sum = surround_top[x_px - surround_radius_px]
+        + surround_top[x_px] + surround_top[x_px + surround_radius_px]
+        + middle[x_px - surround_radius_px]
+        + middle[x_px + surround_radius_px]
+        + surround_bottom[x_px - surround_radius_px]
+        + surround_bottom[x_px]
+        + surround_bottom[x_px + surround_radius_px];
+    *delta = (int32_t)core_sum * 8 - (int32_t)surround_sum * 9;
+    metrics->source_bytes_read += 17u;
+    return true;
+}
+
+static void update_sparse_candidate(
+    sparse_candidate_t *candidate,
+    uint16_t x_px,
+    uint16_t y_px,
+    uint8_t core_diameter_px,
+    uint8_t scale_index,
+    int8_t polarity,
+    int32_t signed_delta)
+{
+    uint32_t score = (uint32_t)(polarity > 0 ? signed_delta : -signed_delta);
+
+    if (((score > candidate->cheap_score)
+         || ((score == candidate->cheap_score)
+             && (core_diameter_px > candidate->core_diameter_px)))
+        && (score <= UINT16_MAX)) {
+        candidate->x_px = x_px;
+        candidate->y_px = y_px;
+        candidate->cheap_score = (uint16_t)score;
+        candidate->core_diameter_px = core_diameter_px;
+        candidate->scale_index = scale_index;
+        candidate->polarity = polarity;
+    }
+}
+
+static void rank_sparse_candidates(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    const seeker_v7_scale_t *scales,
+    uint8_t scale_count,
+    workspace_layout_t *layout,
+    seeker_v7_metrics_t *metrics)
+{
+    size_t cell_index;
+
+    for (cell_index = 0u; cell_index < layout->cell_count; ++cell_index) {
+        const cell_extrema_t *extrema = &layout->cell_extrema[cell_index];
+        sparse_candidate_t *bright = layout->sparse_candidates
+            + cell_index * SEEKER_V7_POLARITIES;
+        sparse_candidate_t *dark = bright + 1u;
+        uint8_t scale_index;
+
+        if (extrema->minimum_value == extrema->maximum_value) {
+            continue;
+        }
+        for (scale_index = 0u; scale_index < scale_count; ++scale_index) {
+            uint16_t bright_x_px = extrema->maximum_x_px;
+            uint16_t bright_y_px = extrema->maximum_y_px;
+            uint16_t dark_x_px = extrema->minimum_x_px;
+            uint16_t dark_y_px = extrema->minimum_y_px;
+            uint16_t refine_radius_px = (uint16_t)(
+                scales[scale_index].core_diameter_px - 1u);
+            uint16_t core_radius_px = (uint16_t)(
+                scales[scale_index].core_diameter_px / 2u);
+            uint16_t surround_radius_px = (uint16_t)(
+                scales[scale_index].surround_diameter_px / 2u);
+            int32_t signed_delta;
+
+            if (extrema->maximum_tied != 0u) {
+                refine_equal_region(
+                    image, width_px, height_px, stride_bytes,
+                    bright_x_px, bright_y_px, refine_radius_px,
+                    extrema->maximum_value,
+                    &bright_x_px, &bright_y_px, metrics);
+            }
+            if (extrema->minimum_tied != 0u) {
+                refine_equal_region(
+                    image, width_px, height_px, stride_bytes,
+                    dark_x_px, dark_y_px, refine_radius_px,
+                    extrema->minimum_value,
+                    &dark_x_px, &dark_y_px, metrics);
+            }
+            if (sparse_delta(image, width_px, height_px, stride_bytes,
+                             bright_x_px, bright_y_px,
+                             core_radius_px, surround_radius_px,
+                             &signed_delta, metrics)
+                && (signed_delta > 0)) {
+                update_sparse_candidate(
+                    bright, bright_x_px, bright_y_px,
+                    (uint8_t)scales[scale_index].core_diameter_px,
+                    scale_index, 1, signed_delta);
+            }
+            if (sparse_delta(image, width_px, height_px, stride_bytes,
+                             dark_x_px, dark_y_px,
+                             core_radius_px, surround_radius_px,
+                             &signed_delta, metrics)
+                && (signed_delta < 0)) {
+                update_sparse_candidate(
+                    dark, dark_x_px, dark_y_px,
+                    (uint8_t)scales[scale_index].core_diameter_px,
+                    scale_index, -1, signed_delta);
+            }
+        }
+    }
+}
+
+static void window_moments(
+    const uint8_t *image,
+    size_t stride_bytes,
+    uint16_t center_x_px,
+    uint16_t center_y_px,
+    uint16_t radius_px,
+    uint32_t *sum,
+    uint32_t *square_sum,
+    seeker_v7_metrics_t *metrics)
+{
+    uint16_t y_px;
+
+    *sum = 0u;
+    *square_sum = 0u;
+    for (y_px = (uint16_t)(center_y_px - radius_px);
+         y_px <= (uint16_t)(center_y_px + radius_px); ++y_px) {
+        const uint8_t *row = image + (size_t)y_px * stride_bytes;
+        uint16_t x_px;
+
+        for (x_px = (uint16_t)(center_x_px - radius_px);
+             x_px <= (uint16_t)(center_x_px + radius_px); ++x_px) {
+            uint32_t value = row[x_px];
+            *sum += value;
+            *square_sum += value * value;
+            ++metrics->source_bytes_read;
+        }
+    }
+}
+
+static bool exact_candidate(
     const uint8_t *image,
     uint16_t width_px,
     uint16_t height_px,
@@ -397,140 +537,121 @@ static void score_scale(
     const seeker_v7_scale_t *scale,
     uint8_t scale_index,
     const seeker_v7_config_t *config,
+    const sparse_candidate_t *sparse,
+    seeker_v7_candidate_t *candidate,
+    seeker_v7_metrics_t *metrics)
+{
+    uint16_t core_radius_px = (uint16_t)(scale->core_diameter_px / 2u);
+    uint16_t surround_radius_px = (uint16_t)(
+        scale->surround_diameter_px / 2u);
+    uint32_t core_sum;
+    uint32_t core_square_sum;
+    uint32_t outer_sum;
+    uint32_t outer_square_sum;
+    uint32_t core_count;
+    uint32_t surround_count;
+    uint32_t ring_count;
+    uint32_t ring_sum;
+    uint32_t ring_square_sum;
+    int64_t signed_delta;
+    uint64_t delta;
+    uint64_t variance_numerator;
+    uint64_t variance_floor;
+    uint64_t denominator;
+    uint64_t score_numerator;
+    uint64_t score_z2_q8;
+
+    if ((sparse->cheap_score == 0u)
+        || (sparse->x_px < surround_radius_px)
+        || (sparse->y_px < surround_radius_px)
+        || ((uint32_t)sparse->x_px + surround_radius_px >= width_px)
+        || ((uint32_t)sparse->y_px + surround_radius_px >= height_px)) {
+        return false;
+    }
+    window_moments(image, stride_bytes, sparse->x_px, sparse->y_px,
+                   surround_radius_px, &outer_sum, &outer_square_sum, metrics);
+    window_moments(image, stride_bytes, sparse->x_px, sparse->y_px,
+                   core_radius_px, &core_sum, &core_square_sum, metrics);
+    core_count = (uint32_t)scale->core_diameter_px * scale->core_diameter_px;
+    surround_count
+        = (uint32_t)scale->surround_diameter_px * scale->surround_diameter_px;
+    ring_count = surround_count - core_count;
+    ring_sum = outer_sum - core_sum;
+    ring_square_sum = outer_square_sum - core_square_sum;
+    signed_delta = (int64_t)core_sum * ring_count
+        - (int64_t)ring_sum * core_count;
+    if (((signed_delta >= 0) ? 1 : -1) != sparse->polarity) {
+        return false;
+    }
+    delta = (uint64_t)(signed_delta < 0 ? -signed_delta : signed_delta);
+    variance_numerator
+        = (uint64_t)ring_square_sum * ring_count - square_u64(ring_sum);
+    variance_floor = (uint64_t)ring_count * ring_count
+        * config->noise_variance_px2;
+    if (variance_numerator < variance_floor) {
+        variance_numerator = variance_floor;
+    }
+    denominator = (uint64_t)core_count * core_count * variance_numerator;
+    score_numerator = square_u64(delta) << SEEKER_V7_SCORE_Q_BITS;
+    if (score_numerator
+        < (uint64_t)config->min_score_z2_q8 * denominator) {
+        return false;
+    }
+
+    score_z2_q8 = score_numerator / denominator;
+    candidate->x_px = sparse->x_px;
+    candidate->y_px = sparse->y_px;
+    candidate->scale_index = scale_index;
+    candidate->polarity = sparse->polarity;
+    candidate->score_z2_q8 = (uint32_t)(
+        score_z2_q8 > UINT32_MAX ? UINT32_MAX : score_z2_q8);
+    candidate->contrast_q8 = (int32_t)(
+        signed_delta * (1 << SEEKER_V7_SCORE_Q_BITS)
+        / (int64_t)((uint64_t)core_count * ring_count));
+    return true;
+}
+
+static void score_sparse_candidates(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    const seeker_v7_scale_t *scales,
+    const seeker_v7_config_t *config,
     workspace_layout_t *layout,
     seeker_v7_metrics_t *metrics)
 {
-    const uint16_t core_diameter_px = scale->core_diameter_px;
-    const uint16_t surround_diameter_px = scale->surround_diameter_px;
-    const uint16_t core_radius_px = (uint16_t)(core_diameter_px / 2u);
-    const uint16_t surround_radius_px = (uint16_t)(surround_diameter_px / 2u);
-    const uint16_t delay_rows = (uint16_t)(
-        surround_radius_px - core_radius_px + 1u);
-    const uint32_t core_count = (uint32_t)core_diameter_px * core_diameter_px;
-    const uint32_t surround_count
-        = (uint32_t)surround_diameter_px * surround_diameter_px;
-    const uint32_t ring_count = surround_count - core_count;
-    const uint64_t variance_floor = (uint64_t)ring_count * ring_count
-        * config->noise_variance_px2;
-    size_t outer_rows = (size_t)surround_diameter_px * width_px;
-    size_t core_rows = (size_t)core_diameter_px * width_px;
-    size_t delayed_rows = (size_t)delay_rows * width_px;
-    uint16_t y_px;
+    size_t sparse_index;
 
-    memset(layout->outer_row_sums, 0, outer_rows * sizeof(uint32_t));
-    memset(layout->outer_row_square_sums, 0, outer_rows * sizeof(uint32_t));
-    memset(layout->core_row_sums, 0, core_rows * sizeof(uint32_t));
-    memset(layout->core_row_square_sums, 0, core_rows * sizeof(uint32_t));
-    memset(layout->core_delay_sums, 0, delayed_rows * sizeof(uint32_t));
-    memset(layout->core_delay_square_sums, 0,
-           delayed_rows * sizeof(uint32_t));
-    memset(layout->outer_vertical_sums, 0,
-           (size_t)width_px * sizeof(uint32_t));
-    memset(layout->outer_vertical_square_sums, 0,
-           (size_t)width_px * sizeof(uint32_t));
-    memset(layout->core_vertical_sums, 0,
-           (size_t)width_px * sizeof(uint32_t));
-    memset(layout->core_vertical_square_sums, 0,
-           (size_t)width_px * sizeof(uint32_t));
+    for (sparse_index = 0u;
+         sparse_index < layout->sparse_candidate_count; ++sparse_index) {
+        const sparse_candidate_t *sparse
+            = &layout->sparse_candidates[sparse_index];
+        size_t cell_index = sparse_index / SEEKER_V7_POLARITIES;
+        seeker_v7_candidate_t candidate;
 
-    for (y_px = 0u; y_px < height_px; ++y_px) {
-        const uint8_t *source_row = image + (size_t)y_px * stride_bytes;
-
-        build_row_prefix(source_row, width_px,
-                         layout->row_prefix_sums,
-                         layout->row_prefix_square_sums);
-        update_vertical_sums(
-            layout->outer_vertical_sums,
-            layout->outer_vertical_square_sums,
-            layout->outer_row_sums,
-            layout->outer_row_square_sums,
-            layout->row_prefix_sums,
-            layout->row_prefix_square_sums,
-            width_px,
-            surround_diameter_px,
-            y_px);
-        update_vertical_sums(
-            layout->core_vertical_sums,
-            layout->core_vertical_square_sums,
-            layout->core_row_sums,
-            layout->core_row_square_sums,
-            layout->row_prefix_sums,
-            layout->row_prefix_square_sums,
-            width_px,
-            core_diameter_px,
-            y_px);
-
-        if ((uint32_t)y_px + 1u >= core_diameter_px) {
-            uint16_t core_center_y_px = (uint16_t)(y_px - core_radius_px);
-            size_t delay_offset = (size_t)(core_center_y_px % delay_rows)
-                * width_px;
-            memcpy(layout->core_delay_sums + delay_offset,
-                   layout->core_vertical_sums,
-                   (size_t)width_px * sizeof(uint32_t));
-            memcpy(layout->core_delay_square_sums + delay_offset,
-                   layout->core_vertical_square_sums,
-                   (size_t)width_px * sizeof(uint32_t));
+        if (sparse->cheap_score == 0u) {
+            continue;
         }
-
-        if ((uint32_t)y_px + 1u >= surround_diameter_px) {
-            uint16_t center_y_px = (uint16_t)(y_px - surround_radius_px);
-            size_t delay_offset = (size_t)(center_y_px % delay_rows) * width_px;
-            const uint32_t *delayed_core_sums
-                = layout->core_delay_sums + delay_offset;
-            const uint32_t *delayed_core_square_sums
-                = layout->core_delay_square_sums + delay_offset;
-            uint16_t x_px;
-
-            for (x_px = surround_radius_px;
-                 x_px < (uint16_t)(width_px - surround_radius_px); ++x_px) {
-                uint64_t core_sum = delayed_core_sums[x_px];
-                uint64_t core_square_sum = delayed_core_square_sums[x_px];
-                uint64_t ring_sum = layout->outer_vertical_sums[x_px] - core_sum;
-                uint64_t ring_square_sum
-                    = layout->outer_vertical_square_sums[x_px] - core_square_sum;
-                int64_t signed_delta = (int64_t)(core_sum * ring_count)
-                    - (int64_t)(ring_sum * core_count);
-                uint64_t delta = (uint64_t)(
-                    signed_delta < 0 ? -signed_delta : signed_delta);
-                uint64_t variance_numerator
-                    = ring_square_sum * ring_count - square_u64(ring_sum);
-                uint64_t denominator;
-                uint64_t score_numerator;
-
-                ++metrics->pixels_evaluated;
-                if (variance_numerator < variance_floor) {
-                    variance_numerator = variance_floor;
-                }
-                denominator = (uint64_t)core_count * core_count
-                    * variance_numerator;
-                score_numerator = square_u64(delta) << SEEKER_V7_SCORE_Q_BITS;
-                if (score_numerator
-                    >= (uint64_t)config->min_score_z2_q8 * denominator) {
-                    uint64_t score_z2_q8 = score_numerator / denominator;
-                    uint16_t cell_x = (uint16_t)(x_px / config->cell_size_px);
-                    uint16_t cell_y = (uint16_t)(
-                        center_y_px / config->cell_size_px);
-                    size_t cell_index = (size_t)cell_y * layout->cell_columns
-                        + cell_x;
-                    seeker_v7_candidate_t candidate;
-
-                    candidate.x_px = x_px;
-                    candidate.y_px = center_y_px;
-                    candidate.scale_index = scale_index;
-                    candidate.polarity = (int8_t)(signed_delta >= 0 ? 1 : -1);
-                    candidate.score_z2_q8 = (uint32_t)(
-                        score_z2_q8 > UINT32_MAX ? UINT32_MAX : score_z2_q8);
-                    candidate.contrast_q8 = (int32_t)(
-                        signed_delta * (1 << SEEKER_V7_SCORE_Q_BITS)
-                        / (int64_t)((uint64_t)core_count * ring_count));
-                    ++metrics->threshold_hits;
-                    if ((layout->cell_peaks[cell_index].score_z2_q8 == 0u)
-                        || candidate_is_better(
-                            &candidate, &layout->cell_peaks[cell_index])) {
-                        layout->cell_peaks[cell_index] = candidate;
-                    }
-                }
-            }
+        ++metrics->provisional_peaks;
+        if ((square_u64(sparse->cheap_score) << SEEKER_V7_SCORE_Q_BITS)
+            < (uint64_t)config->min_score_z2_q8
+                * SEEKER_V7_SPARSE_NOISE_WEIGHT
+                * config->noise_variance_px2) {
+            continue;
+        }
+        ++metrics->exact_scores_evaluated;
+        if (!exact_candidate(image, width_px, height_px, stride_bytes,
+                             &scales[sparse->scale_index],
+                             sparse->scale_index, config, sparse,
+                             &candidate, metrics)) {
+            continue;
+        }
+        ++metrics->threshold_hits;
+        if ((layout->cell_peaks[cell_index].score_z2_q8 == 0u)
+            || candidate_is_better(&candidate,
+                                   &layout->cell_peaks[cell_index])) {
+            layout->cell_peaks[cell_index] = candidate;
         }
     }
 }
@@ -556,7 +677,7 @@ static bool suppressed_by_selected(
     return false;
 }
 
-static uint8_t select_candidates(
+static void select_candidates(
     workspace_layout_t *layout,
     const seeker_v7_config_t *config,
     seeker_v7_candidate_t *candidates,
@@ -575,12 +696,12 @@ static uint8_t select_candidates(
             ++metrics->populated_cells;
         }
     }
-
     while (selected_count < limit) {
-        const seeker_v7_candidate_t *best = NULL;
+        seeker_v7_candidate_t *best = NULL;
+
         for (cell_index = 0u; cell_index < layout->cell_count; ++cell_index) {
-            const seeker_v7_candidate_t *candidate
-                = &layout->cell_peaks[cell_index];
+            seeker_v7_candidate_t *candidate = &layout->cell_peaks[cell_index];
+
             if ((candidate->score_z2_q8 == 0u)
                 || suppressed_by_selected(candidate, candidates, selected_count,
                                           config->nms_radius_px)) {
@@ -594,10 +715,9 @@ static uint8_t select_candidates(
             break;
         }
         candidates[selected_count++] = *best;
-        ((seeker_v7_candidate_t *)best)->score_z2_q8 = 0u;
+        best->score_z2_q8 = 0u;
     }
     metrics->candidate_count = selected_count;
-    return selected_count;
 }
 
 size_t seeker_v7_proposal_workspace_bytes(
@@ -632,7 +752,7 @@ seeker_v7_status_t seeker_v7_proposal_scan(
 {
     workspace_layout_t layout;
     size_t required_bytes;
-    uint8_t scale_index;
+    uint32_t started_cycles;
 
     if ((image == NULL) || (workspace == NULL) || (candidates == NULL)
         || (metrics == NULL) || (stride_bytes < width_px)
@@ -643,23 +763,37 @@ seeker_v7_status_t seeker_v7_proposal_scan(
     }
     required_bytes = layout.payload_bytes + (SEEKER_V7_ALIGNMENT - 1u);
     if ((workspace_bytes < required_bytes)
-        || !assign_workspace(workspace, workspace_bytes, width_px, &layout)) {
+        || !assign_workspace(workspace, workspace_bytes, &layout)) {
         return SEEKER_V7_WORKSPACE_TOO_SMALL;
     }
 
     memset(metrics, 0, sizeof(*metrics));
+    started_cycles = profile_cycles_now();
     memset(candidates, 0, (size_t)candidate_capacity * sizeof(*candidates));
     memset(layout.cell_peaks, 0,
            layout.cell_count * sizeof(*layout.cell_peaks));
+    memset(layout.cell_extrema, 0,
+           layout.cell_count * sizeof(*layout.cell_extrema));
+    memset(layout.sparse_candidates, 0,
+           layout.sparse_candidate_count * sizeof(*layout.sparse_candidates));
+    profile_cycles_finish(&metrics->setup_cycles, started_cycles);
     metrics->workspace_peak_bytes = (uint32_t)required_bytes;
-    metrics->source_bytes_read = (uint64_t)width_px * height_px * scale_count;
 
-    for (scale_index = 0u; scale_index < scale_count; ++scale_index) {
-        score_scale(image, width_px, height_px, stride_bytes,
-                    &scales[scale_index], scale_index, config,
-                    &layout, metrics);
-    }
-    (void)select_candidates(&layout, config, candidates,
-                            candidate_capacity, metrics);
+    started_cycles = profile_cycles_now();
+    find_cell_extrema(image, width_px, height_px, stride_bytes,
+                      config, &layout, metrics);
+    profile_cycles_finish(&metrics->extrema_cycles, started_cycles);
+    started_cycles = profile_cycles_now();
+    rank_sparse_candidates(image, width_px, height_px, stride_bytes,
+                           scales, scale_count, &layout, metrics);
+    profile_cycles_finish(&metrics->sparse_cycles, started_cycles);
+    started_cycles = profile_cycles_now();
+    score_sparse_candidates(image, width_px, height_px, stride_bytes,
+                            scales, config, &layout, metrics);
+    profile_cycles_finish(&metrics->exact_cycles, started_cycles);
+    started_cycles = profile_cycles_now();
+    select_candidates(&layout, config, candidates,
+                      candidate_capacity, metrics);
+    profile_cycles_finish(&metrics->nms_cycles, started_cycles);
     return SEEKER_V7_OK;
 }

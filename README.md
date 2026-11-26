@@ -21,6 +21,9 @@
 > scans an unscaled grayscale image into bounded native-pixel candidates and
 > reports DWT cycles plus Cortex-M55 PMU events for the timed C span. It does
 > not replace the production camera script or alter the filesystem partition.
+> The current three-scale 800×800 kernel uses 120,007 workspace bytes and
+> measures 21.87 ms on a clean target frame and 67.49 ms on one captured live
+> frame; real-scene recall is not yet qualified.
 > Build with `make -j8 TARGET=OPENMV_N6`; flash only the `FIRMWARE` DFU
 > partition with the official `dfu-util` command-line tool.
     

@@ -257,7 +257,7 @@ static mp_obj_t py_seeker_v7_scan(size_t n_args, const mp_obj_t *pos_args, mp_ma
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("proposal scan failed"));
     }
 
-    mp_obj_t result = mp_obj_new_dict(14);
+    mp_obj_t result = mp_obj_new_dict(21);
     py_seeker_v7_dict_store(result, MP_QSTR_candidates,
                             py_seeker_v7_candidates(candidates, metrics.candidate_count));
     py_seeker_v7_dict_store(result, MP_QSTR_proposal_cycles,
@@ -266,6 +266,20 @@ static mp_obj_t py_seeker_v7_scan(size_t n_args, const mp_obj_t *pos_args, mp_ma
                             mp_obj_new_int_from_uint(omv_cycles_to_us(proposal_cycles)));
     py_seeker_v7_dict_store(result, MP_QSTR_pixels_evaluated,
                             mp_obj_new_int_from_uint(metrics.pixels_evaluated));
+    py_seeker_v7_dict_store(result, MP_QSTR_provisional_peaks,
+                            mp_obj_new_int_from_uint(metrics.provisional_peaks));
+    py_seeker_v7_dict_store(result, MP_QSTR_exact_scores_evaluated,
+                            mp_obj_new_int_from_uint(metrics.exact_scores_evaluated));
+    py_seeker_v7_dict_store(result, MP_QSTR_setup_cycles,
+                            mp_obj_new_int_from_uint(metrics.setup_cycles));
+    py_seeker_v7_dict_store(result, MP_QSTR_extrema_cycles,
+                            mp_obj_new_int_from_uint(metrics.extrema_cycles));
+    py_seeker_v7_dict_store(result, MP_QSTR_sparse_cycles,
+                            mp_obj_new_int_from_uint(metrics.sparse_cycles));
+    py_seeker_v7_dict_store(result, MP_QSTR_exact_cycles,
+                            mp_obj_new_int_from_uint(metrics.exact_cycles));
+    py_seeker_v7_dict_store(result, MP_QSTR_nms_cycles,
+                            mp_obj_new_int_from_uint(metrics.nms_cycles));
     py_seeker_v7_dict_store(result, MP_QSTR_threshold_hits,
                             mp_obj_new_int_from_uint(metrics.threshold_hits));
     py_seeker_v7_dict_store(result, MP_QSTR_populated_cells,
