@@ -385,13 +385,13 @@ static bool sparse_delta(
         + (size_t)(y_px - surround_radius_px) * stride_bytes;
     surround_bottom = image
         + (size_t)(y_px + surround_radius_px) * stride_bytes;
-    core_sum = middle[x_px]
+    core_sum = (uint32_t)middle[x_px]
         + core_top[x_px - core_radius_px] + core_top[x_px]
         + core_top[x_px + core_radius_px] + middle[x_px - core_radius_px]
         + middle[x_px + core_radius_px]
         + core_bottom[x_px - core_radius_px] + core_bottom[x_px]
         + core_bottom[x_px + core_radius_px];
-    surround_sum = surround_top[x_px - surround_radius_px]
+    surround_sum = (uint32_t)surround_top[x_px - surround_radius_px]
         + surround_top[x_px] + surround_top[x_px + surround_radius_px]
         + middle[x_px - surround_radius_px]
         + middle[x_px + surround_radius_px]
