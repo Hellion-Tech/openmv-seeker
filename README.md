@@ -15,6 +15,14 @@
   - [ Building the firmware from source](#building-the-firmware-from-source)
   - [Contributing to the project](#contributing-to-the-project)
     + [Contribution guidelines](#contribution-guidelines)
+
+> **Hellion v7 N6 branch:** `hellion-v7` is based on OpenMV v5.0.1 and adds
+> the N6-only `seeker_v7` native module under `modules/seeker_v7/`. The module
+> scans an unscaled grayscale image into bounded native-pixel candidates and
+> reports DWT cycles plus Cortex-M55 PMU events for the timed C span. It does
+> not replace the production camera script or alter the filesystem partition.
+> Build with `make -j8 TARGET=OPENMV_N6`; flash only the `FIRMWARE` DFU
+> partition with the official `dfu-util` command-line tool.
     
 ## Overview
 

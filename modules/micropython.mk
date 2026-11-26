@@ -25,6 +25,13 @@ OMV_MOD_DIR := $(USERMOD_DIR)
 SRC_USERMOD += $(wildcard $(OMV_MOD_DIR)/*.c)
 SRC_USERMOD_CXX += $(wildcard $(OMV_MOD_DIR)/*.cpp)
 
+# Add the N6 seeker proposal module without affecting other board images.
+ifeq ($(TARGET),OPENMV_N6)
+OMV_SEEKER_V7_MOD_DIR := $(OMV_MOD_DIR)/seeker_v7
+SRC_USERMOD += $(wildcard $(OMV_SEEKER_V7_MOD_DIR)/*.c)
+CFLAGS_USERMOD += -I$(OMV_SEEKER_V7_MOD_DIR)
+endif
+
 # Add OpenMV port-specific modules.
 OMV_PORT_MOD_DIR := $(OMV_MOD_DIR)/../ports/$(PORT)/modules
 SRC_USERMOD += $(wildcard $(OMV_PORT_MOD_DIR)/*.c)
