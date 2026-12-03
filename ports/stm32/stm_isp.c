@@ -95,8 +95,7 @@ float stm_isp_update_awb(omv_csi_t *csi, uint32_t pipe) {
     return luminance;
 }
 
-int stm_isp_init(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat, bool raw_output) {
-    // Configure the pixel processing pipeline.
+int stm_isp_init_output(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat) {
     DCMIPP_PipeConfTypeDef pcfg = {
         .FrameRate = DCMIPP_FRAME_RATE_ALL
     };
@@ -112,6 +111,14 @@ int stm_isp_init(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat, bool raw_
     }
 
     if (HAL_DCMIPP_PIPE_SetConfig(&csi->dcmipp, pipe, &pcfg) != HAL_OK) {
+        return -1;
+    }
+
+    return 0;
+}
+
+int stm_isp_init(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat, bool raw_output) {
+    if (stm_isp_init_output(csi, pipe, pixformat)) {
         return -1;
     }
 
@@ -228,6 +235,81 @@ static int stm_isp_axis_scaler(uint32_t src, int dec, uint32_t dst,
     return 0;
 }
 
+static int stm_isp_configure_scaler(
+    omv_csi_t *csi,
+    uint32_t pipe,
+    uint32_t crop_x_px,
+    uint32_t crop_y_px,
+    uint32_t crop_width_px,
+    uint32_t crop_height_px,
+    uint32_t output_width_px,
+    uint32_t output_height_px) {
+    int horizontal_decimation = -1;
+    int vertical_decimation = -1;
+    uint32_t horizontal_ratio;
+    uint32_t horizontal_divisor;
+    uint32_t vertical_ratio;
+    uint32_t vertical_divisor;
+
+    for (int decimation = 0; decimation < 4; ++decimation) {
+        if (!stm_isp_axis_scaler(crop_width_px, decimation, output_width_px,
+                                 &horizontal_ratio, &horizontal_divisor)) {
+            horizontal_decimation = decimation;
+            break;
+        }
+    }
+
+    for (int decimation = 0; decimation < 4; ++decimation) {
+        if (!stm_isp_axis_scaler(crop_height_px, decimation, output_height_px,
+                                 &vertical_ratio, &vertical_divisor)) {
+            vertical_decimation = decimation;
+            break;
+        }
+    }
+
+    if (horizontal_decimation < 0 || vertical_decimation < 0) {
+        return -1;
+    }
+
+    DCMIPP_CropConfTypeDef ccfg = {
+        .HStart = crop_x_px,
+        .VStart = crop_y_px,
+        .HSize = crop_width_px,
+        .VSize = crop_height_px,
+    };
+
+    if (HAL_DCMIPP_PIPE_SetCropConfig(&csi->dcmipp, pipe, &ccfg) != HAL_OK ||
+        HAL_DCMIPP_PIPE_EnableCrop(&csi->dcmipp, pipe) != HAL_OK) {
+        return -1;
+    }
+
+    DCMIPP_DecimationConfTypeDef decimation = {
+        .HRatio = (horizontal_decimation << DCMIPP_P1DECR_HDEC_Pos),
+        .VRatio = (vertical_decimation << DCMIPP_P1DECR_VDEC_Pos),
+    };
+
+    if (HAL_DCMIPP_PIPE_SetDecimationConfig(&csi->dcmipp, pipe, &decimation) != HAL_OK ||
+        HAL_DCMIPP_PIPE_EnableDecimation(&csi->dcmipp, pipe) != HAL_OK) {
+        return -1;
+    }
+
+    DCMIPP_DownsizeTypeDef downsize = {
+        .HSize = output_width_px,
+        .VSize = output_height_px,
+        .HRatio = horizontal_ratio,
+        .VRatio = vertical_ratio,
+        .HDivFactor = horizontal_divisor,
+        .VDivFactor = vertical_divisor,
+    };
+
+    if (HAL_DCMIPP_PIPE_SetDownsizeConfig(&csi->dcmipp, pipe, &downsize) != HAL_OK ||
+        HAL_DCMIPP_PIPE_EnableDownsize(&csi->dcmipp, pipe) != HAL_OK) {
+        return -1;
+    }
+
+    return 0;
+}
+
 int stm_isp_set_scaler(omv_csi_t *csi, uint32_t pipe) {
     framebuffer_t *fb = csi->fb;
     uint32_t dst_w = csi->resolution[csi->framesize][0];
@@ -265,69 +347,39 @@ int stm_isp_set_scaler(omv_csi_t *csi, uint32_t pipe) {
     ar_w = fb->u * ar_w / dst_w;
     ar_h = fb->v * ar_h / dst_h;
 
-    // Determine decimation and downsize ratios.
-    int h_dec = -1;
-    int v_dec = -1;
-    uint32_t h_ratio;
-    uint32_t h_div;
-    uint32_t v_ratio;
-    uint32_t v_div;
+    return stm_isp_configure_scaler(
+        csi, pipe, ar_x, ar_y, ar_w, ar_h, fb->u, fb->v);
+}
 
-    for (int i = 0; i < 4; i++) {
-        if (!stm_isp_axis_scaler(ar_w, i, fb->u, &h_ratio, &h_div)) {
-            h_dec = i;
-            break;
-        }
-    }
+int stm_isp_set_scaler_output(omv_csi_t *csi, uint32_t pipe,
+                              uint16_t output_width_px, uint16_t output_height_px) {
+    uint32_t target_width_px = csi->resolution[csi->framesize][0];
+    uint32_t target_height_px = csi->resolution[csi->framesize][1];
+    uint32_t source_width_px = csi->src_w ? csi->src_w : target_width_px;
+    uint32_t source_height_px = csi->src_h ? csi->src_h : target_height_px;
+    uint32_t crop_x_px;
+    uint32_t crop_y_px;
+    uint32_t crop_width_px;
+    uint32_t crop_height_px;
 
-    for (int i = 0; i < 4; i++) {
-        if (!stm_isp_axis_scaler(ar_h, i, fb->v, &v_ratio, &v_div)) {
-            v_dec = i;
-            break;
-        }
-    }
-
-    // Target image is too small.
-    if (h_dec < 0 || v_dec < 0) {
+    if ((output_width_px == 0u) || (output_height_px == 0u)) {
         return -1;
     }
 
-    DCMIPP_CropConfTypeDef ccfg = {
-        .HStart = ar_x,
-        .VStart = ar_y,
-        .HSize = ar_w,
-        .VSize = ar_h,
-    };
-
-    if (HAL_DCMIPP_PIPE_SetCropConfig(&csi->dcmipp, pipe, &ccfg) != HAL_OK ||
-        HAL_DCMIPP_PIPE_EnableCrop(&csi->dcmipp, pipe) != HAL_OK) {
-        return -1;
+    if (source_width_px * output_height_px > output_width_px * source_height_px) {
+        crop_height_px = source_height_px;
+        crop_width_px = source_height_px * output_width_px / output_height_px;
+        crop_x_px = (source_width_px - crop_width_px) / 2u;
+        crop_y_px = 0u;
+    } else {
+        crop_width_px = source_width_px;
+        crop_height_px = source_width_px * output_height_px / output_width_px;
+        crop_x_px = 0u;
+        crop_y_px = (source_height_px - crop_height_px) / 2u;
     }
 
-    DCMIPP_DecimationConfTypeDef dec = {
-        .HRatio = (h_dec << DCMIPP_P1DECR_HDEC_Pos),
-        .VRatio = (v_dec << DCMIPP_P1DECR_VDEC_Pos),
-    };
-
-    if (HAL_DCMIPP_PIPE_SetDecimationConfig(&csi->dcmipp, pipe, &dec) != HAL_OK ||
-        HAL_DCMIPP_PIPE_EnableDecimation(&csi->dcmipp, pipe) != HAL_OK) {
-        return -1;
-    }
-
-    DCMIPP_DownsizeTypeDef ds = {
-        .HSize = fb->u,
-        .VSize = fb->v,
-        .HRatio = h_ratio,
-        .VRatio = v_ratio,
-        .HDivFactor = h_div,
-        .VDivFactor = v_div,
-    };
-
-    if (HAL_DCMIPP_PIPE_SetDownsizeConfig(&csi->dcmipp, pipe, &ds) != HAL_OK ||
-        HAL_DCMIPP_PIPE_EnableDownsize(&csi->dcmipp, pipe) != HAL_OK) {
-        return -1;
-    }
-
-    return 0;
+    return stm_isp_configure_scaler(
+        csi, pipe, crop_x_px, crop_y_px, crop_width_px, crop_height_px,
+        output_width_px, output_height_px);
 }
 #endif  // DCMIPP

@@ -18,12 +18,39 @@
 
 > **Hellion v7 N6 branch:** `hellion-v7` is based on OpenMV v5.0.1 and adds
 > the N6-only `seeker_v7` native module under `modules/seeker_v7/`. The module
-> scans an unscaled grayscale image into bounded native-pixel candidates and
+> scans an unscaled grayscale image or ROI into bounded native-pixel candidates and
 > reports DWT cycles plus Cortex-M55 PMU events for the timed C span. It does
 > not replace the production camera script or alter the filesystem partition.
-> The current three-scale 800×800 kernel uses 120,007 workspace bytes and
-> measures 21.87 ms on a clean target frame and 67.49 ms on one captured live
-> frame; real-scene recall is not yet qualified.
+> The current dark-only kernel uses M55 MVE reductions to compare 8×8 area
+> sums inside 16×16 cells, rejects isolated dark pixels, and applies exact
+> three-scale local contrast only to bounded survivors. An optional ROI is
+> scanned in place with original stride and returned candidates are frame-space.
+> It uses 95,007 workspace bytes. Final hardware measures 19.06 ms on one cached
+> full 800×800 ceiling frame and 0.296 ms on a cached 192×128 ROI; the live
+> full-frame loop is 19.57 ms / 51.1 FPS. Real-scene recall is not yet qualified.
+> An optional `grid=True` path accepts 2/4/8/16/32 px blocks and exact-scores
+> only its bounded response shortlist. Rolling column moments replace repeated
+> 5×5-minus-3×3 ring reads, and 2×2/4×4 blocks use fixed accumulators. On one
+> held 800×800 target frame, grid-4/grid-8 measure 20.93/12.56 ms, down from
+> 43.19/15.72 ms, with bit-identical candidates. The 8 px configuration uses
+> 78,623 workspace bytes. A
+> separate four-candidate 80×80-to-160×160 mosaic reduced four verifier calls
+> from 67.65 ms to 18.24 ms. Both are experimental: no target dataset was
+> mounted, so recall and mosaic quality remain unqualified and production still
+> uses the original cell kernel with sequential verification.
+> The N6 fork also exposes experimental synchronous
+> `csi.CSI.snapshot_pipe2(image)` and owned asynchronous Pipe2 capture. Calling
+> `snapshot_pipe2_begin(image)` transfers the image to DMA; `snapshot_pipe2_finish()`
+> returns `(image, sequence, vsync_us, completed_us)` and transfers it back to
+> the CPU. `snapshot_pipe2_ready()` polls without blocking and
+> `snapshot_pipe2_abort()` cancels an in-flight transfer. This supports a safe
+> A/B loop where Pipe2 fills one buffer while the proposal kernel reads the
+> other. The timestamps are sampled from the hardware Pipe2 VSYNC and frame
+> interrupts using the board microsecond counter.
+> It shares DCMIPP CSI input with Pipe1, scales the same full field into a
+> caller-owned grayscale image, and keeps Pipe2 frame events out of the primary
+> framebuffer queue. Production integration remains open.
+> The linked experimental firmware is 1,997,848 bytes (54.44% of its partition).
 > Build with `make -j8 TARGET=OPENMV_N6`; flash only the `FIRMWARE` DFU
 > partition with the official `dfu-util` command-line tool.
     

@@ -226,18 +226,21 @@ MPY_CFLAGS += -DMICROPY_BOARD_PENDSV_ENTRIES="$(MPY_PENDSV_ENTRIES)"
 MPY_MAKE_FILE ?=
 MPY_MAKE_TARGET ?=
 MPY_LIB = $(BUILD)/lib/libmicropython.a
+MPY_OBJ_LIST = $(BUILD)/lib/micropython.objects
 
 .PHONY: FORCE
 $(MPY_LIB): FORCE | FIRM_DIRS
 	$(MAKE) -C $(MICROPY_DIR)/ports/$(PORT) $(MPY_MAKE_FILE) \
         BUILD=$(BUILD)/$(MICROPY_DIR) $(MPY_MKARGS) $(MPY_MAKE_TARGET)
 	$(ECHO) "AR $@"
-	$(RM) -f $@
-	$(AR) rcs $@ $$(find $(BUILD)/$(MICROPY_DIR) -name '*.o' \
+	$(RM) -f $@ $(MPY_OBJ_LIST)
+	$(Q)find $(BUILD)/$(MICROPY_DIR) -name '*.o' \
         ! -path '$(BUILD)/$(MICROPY_DIR)$(TOP_DIR)/*' \
         ! -name 'main.*' \
         ! -name 'pendsv.*' \
-        $(MPY_LIB_EXCLUDE))
+        $(MPY_LIB_EXCLUDE) > $(MPY_OBJ_LIST)
+	$(AR) rcs $@ @$(MPY_OBJ_LIST)
+	$(RM) -f $(MPY_OBJ_LIST)
 
 LIBS += -Wl,--whole-archive $(MPY_LIB) -Wl,--no-whole-archive
 

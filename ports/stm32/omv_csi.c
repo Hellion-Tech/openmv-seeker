@@ -47,8 +47,24 @@
 
 #if defined(DCMIPP)
 #define USE_DCMIPP          (1)
-// NOTE using PIPE1.
 #define DCMIPP_PIPE         (DCMIPP_PIPE1)
+
+typedef enum {
+    STM_CSI_PIPE2_IDLE,
+    STM_CSI_PIPE2_FILLING,
+    STM_CSI_PIPE2_READY,
+} stm_csi_pipe2_state_t;
+
+typedef struct {
+    volatile stm_csi_pipe2_state_t state;
+    uint8_t *data;
+    size_t size_bytes;
+    volatile uint32_t sequence;
+    volatile uint32_t vsync_us;
+    volatile uint32_t completed_us;
+} stm_csi_pipe2_capture_t;
+
+static stm_csi_pipe2_capture_t stm_csi_pipe2;
 #endif
 
 #if defined(PSSI)
@@ -120,7 +136,8 @@ void omv_csi_mdma_irq_handler(void) {
 static bool stm_csi_is_active(omv_csi_t *csi) {
     #if USE_DCMIPP
     if (csi->mipi_if) {
-        return (DCMIPP->P1FCTCR & DCMIPP_P1FCTCR_CPTREQ);
+        return (DCMIPP->P1FCTCR & DCMIPP_P1FCTCR_CPTREQ) ||
+               (DCMIPP->P2FCTCR & DCMIPP_P2FCTCR_CPTREQ);
     }
     #endif
     return (DCMI->CR & DCMI_CR_ENABLE);
@@ -251,6 +268,11 @@ static int stm_csi_config(omv_csi_t *csi, omv_csi_config_t config) {
                 return OMV_CSI_ERROR_CSI_INIT_FAILED;
             }
 
+            if (HAL_DCMIPP_CSI_PIPE_SetConfig(&csi->dcmipp, DCMIPP_PIPE2, &csi_pcfg) != HAL_OK ||
+                HAL_DCMIPP_PIPE_CSI_EnableShare(&csi->dcmipp, DCMIPP_PIPE2) != HAL_OK) {
+                return OMV_CSI_ERROR_CSI_INIT_FAILED;
+            }
+
             // ST software workaround for spurious DCMIPP multiline interrupts triggering the VENC hardware
             // handshake input in frame mode which crashes the VENC.
             if (HAL_DCMIPP_PIPE_EnableLineEvent(&csi->dcmipp, DCMIPP_PIPE, DCMIPP_MULTILINE_128_LINES) != HAL_OK ||
@@ -313,6 +335,9 @@ static int stm_csi_config(omv_csi_t *csi, omv_csi_config_t config) {
             if (stm_isp_init(csi, DCMIPP_PIPE, csi->pixformat, csi->raw_output)) {
                 return OMV_CSI_ERROR_CSI_INIT_FAILED;
             }
+            if (stm_isp_init_output(csi, DCMIPP_PIPE2, csi->pixformat)) {
+                return OMV_CSI_ERROR_CSI_INIT_FAILED;
+            }
             #endif
         }
     }
@@ -356,6 +381,15 @@ static int stm_csi_abort(omv_csi_t *csi, bool fifo_flush, bool in_irq) {
         __HAL_DCMI_CLEAR_FLAG(&csi->dcmi, DCMI_FLAG_FRAMERI);
     } else {
         #if USE_DCMIPP
+        CLEAR_BIT(DCMIPP->P2FCTCR, DCMIPP_P2FCTCR_CPTREQ);
+        CLEAR_BIT(DCMIPP->P2FSCR, DCMIPP_P2FSCR_PIPEN);
+        __HAL_DCMIPP_DISABLE_IT(&csi->dcmipp,
+                                DCMIPP_IT_PIPE2_FRAME | DCMIPP_IT_PIPE2_VSYNC |
+                                DCMIPP_IT_PIPE2_LINE | DCMIPP_IT_PIPE2_OVR);
+        csi->dcmipp.PipeState[DCMIPP_PIPE2] = HAL_DCMIPP_PIPE_STATE_READY;
+        stm_csi_pipe2.state = STM_CSI_PIPE2_IDLE;
+        stm_csi_pipe2.data = NULL;
+        stm_csi_pipe2.size_bytes = 0;
         HAL_DCMIPP_CSI_PIPE_Stop(&csi->dcmipp, DCMIPP_PIPE, DCMIPP_VIRTUAL_CHANNEL0);
         #endif // USE_DCMIPP
     }
@@ -481,8 +515,118 @@ void HAL_DCMI_FrameEventCallback(DCMI_HandleTypeDef *hdcmi) {
 }
 
 #if USE_DCMIPP
+void HAL_DCMIPP_PIPE_VsyncEventCallback(DCMIPP_HandleTypeDef *hdcmi, uint32_t pipe) {
+    if ((pipe == DCMIPP_PIPE2) && (stm_csi_pipe2.state == STM_CSI_PIPE2_FILLING)) {
+        stm_csi_pipe2.vsync_us = mp_hal_ticks_us();
+    }
+}
+
 void HAL_DCMIPP_PIPE_FrameEventCallback(DCMIPP_HandleTypeDef *hdcmi, uint32_t pipe) {
+    if (pipe == DCMIPP_PIPE2) {
+        if (stm_csi_pipe2.state == STM_CSI_PIPE2_FILLING) {
+            stm_csi_pipe2.completed_us = mp_hal_ticks_us();
+            stm_csi_pipe2.sequence++;
+            stm_csi_pipe2.state = STM_CSI_PIPE2_READY;
+        }
+        return;
+    }
     stm_csi_frame_event(OMV_CONTAINER_OF(hdcmi, omv_csi_t, dcmipp), pipe);
+}
+#endif
+
+#if USE_DCMIPP && defined(STM32N6)
+void omv_csi_snapshot_pipe2_abort(omv_csi_t *csi) {
+    if ((csi == NULL) || !csi->mipi_if) {
+        return;
+    }
+    CLEAR_BIT(DCMIPP->P2FCTCR, DCMIPP_P2FCTCR_CPTREQ);
+    for (mp_uint_t start_ms = mp_hal_ticks_ms();
+         (DCMIPP->CMSR1 & DCMIPP_CMSR1_P2CPTACT) != 0u;) {
+        if ((mp_hal_ticks_ms() - start_ms) > OMV_CSI_TIMEOUT_MS) {
+            break;
+        }
+    }
+    CLEAR_BIT(DCMIPP->P2FSCR, DCMIPP_P2FSCR_PIPEN);
+    __HAL_DCMIPP_DISABLE_IT(&csi->dcmipp,
+                            DCMIPP_IT_PIPE2_FRAME | DCMIPP_IT_PIPE2_VSYNC |
+                            DCMIPP_IT_PIPE2_LINE | DCMIPP_IT_PIPE2_OVR);
+    csi->dcmipp.PipeState[DCMIPP_PIPE2] = HAL_DCMIPP_PIPE_STATE_READY;
+    stm_csi_pipe2.state = STM_CSI_PIPE2_IDLE;
+    stm_csi_pipe2.data = NULL;
+    stm_csi_pipe2.size_bytes = 0;
+}
+
+bool omv_csi_snapshot_pipe2_ready() {
+    return stm_csi_pipe2.state == STM_CSI_PIPE2_READY;
+}
+
+int omv_csi_snapshot_pipe2_begin(omv_csi_t *csi, image_t *image) {
+    if ((csi == NULL) || (image == NULL) || !csi->mipi_if ||
+        (csi->pixformat != PIXFORMAT_GRAYSCALE) ||
+        (image->pixfmt != PIXFORMAT_GRAYSCALE) || !image->is_mutable ||
+        (image->w <= 0) || (image->h <= 0) ||
+        (((uint32_t) image->w % OMV_CSI_LINE_ALIGNMENT) != 0u) ||
+        (((uintptr_t) image->data % OMV_DMA_ALIGNMENT) != 0u)) {
+        return OMV_CSI_ERROR_INVALID_ARGUMENT;
+    }
+    if ((stm_csi_pipe2.state != STM_CSI_PIPE2_IDLE) ||
+        ((DCMIPP->P2FCTCR & DCMIPP_P2FCTCR_CPTREQ) != 0u)) {
+        return OMV_CSI_ERROR_WOULD_BLOCK;
+    }
+    if (stm_isp_set_scaler_output(csi, DCMIPP_PIPE2, image->w, image->h) ||
+        (HAL_DCMIPP_PIPE_SetPitch(&csi->dcmipp, DCMIPP_PIPE2, image->w) != HAL_OK)) {
+        return OMV_CSI_ERROR_CSI_INIT_FAILED;
+    }
+
+    stm_csi_pipe2.data = image->data;
+    stm_csi_pipe2.size_bytes = image_size(image);
+    stm_csi_pipe2.vsync_us = 0;
+    stm_csi_pipe2.completed_us = 0;
+    MP_HAL_CLEANINVALIDATE_DCACHE(stm_csi_pipe2.data, stm_csi_pipe2.size_bytes);
+    stm_csi_pipe2.state = STM_CSI_PIPE2_FILLING;
+    if (HAL_DCMIPP_CSI_PIPE_Start(&csi->dcmipp, DCMIPP_PIPE2,
+                                  DCMIPP_VIRTUAL_CHANNEL0,
+                                  (uint32_t) image->data,
+                                  DCMIPP_MODE_SNAPSHOT) != HAL_OK) {
+        stm_csi_pipe2.state = STM_CSI_PIPE2_IDLE;
+        stm_csi_pipe2.data = NULL;
+        stm_csi_pipe2.size_bytes = 0;
+        return OMV_CSI_ERROR_CAPTURE_FAILED;
+    }
+    return 0;
+}
+
+int omv_csi_snapshot_pipe2_finish(omv_csi_t *csi, omv_csi_pipe2_frame_t *frame, bool blocking) {
+    if ((csi == NULL) || (frame == NULL) || !csi->mipi_if ||
+        (stm_csi_pipe2.state == STM_CSI_PIPE2_IDLE)) {
+        return OMV_CSI_ERROR_INVALID_ARGUMENT;
+    }
+    if (!blocking && (stm_csi_pipe2.state != STM_CSI_PIPE2_READY)) {
+        return OMV_CSI_ERROR_WOULD_BLOCK;
+    }
+
+    for (mp_uint_t start_ms = mp_hal_ticks_ms(); stm_csi_pipe2.state != STM_CSI_PIPE2_READY;
+         mp_event_handle_nowait()) {
+        if ((mp_hal_ticks_ms() - start_ms) > OMV_CSI_TIMEOUT_MS) {
+            omv_csi_snapshot_pipe2_abort(csi);
+            return OMV_CSI_ERROR_CAPTURE_TIMEOUT;
+        }
+    }
+
+    frame->sequence = stm_csi_pipe2.sequence;
+    frame->vsync_us = stm_csi_pipe2.vsync_us;
+    frame->completed_us = stm_csi_pipe2.completed_us;
+    uint8_t *data = stm_csi_pipe2.data;
+    size_t size_bytes = stm_csi_pipe2.size_bytes;
+    omv_csi_snapshot_pipe2_abort(csi);
+    SCB_InvalidateDCache_by_Addr(data, size_bytes);
+    return 0;
+}
+
+int omv_csi_snapshot_pipe2(omv_csi_t *csi, image_t *image) {
+    omv_csi_pipe2_frame_t frame;
+    int error = omv_csi_snapshot_pipe2_begin(csi, image);
+    return (error != 0) ? error : omv_csi_snapshot_pipe2_finish(csi, &frame, true);
 }
 #endif
 

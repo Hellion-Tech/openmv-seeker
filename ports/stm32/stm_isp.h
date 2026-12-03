@@ -38,11 +38,16 @@
 #include "omv_csi.h"
 
 #ifdef DCMIPP
+// Configure one pipe's memory pixel format; the caller supplies a valid output format.
+int stm_isp_init_output(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat);
 int stm_isp_init(omv_csi_t *csi, uint32_t pipe, pixformat_t pixformat, bool raw_output);
 int stm_isp_update_gamma_table(omv_csi_t *csi, uint32_t pipe,
                                float brightness, float contrast, float gamma);
 float stm_isp_update_awb(omv_csi_t *csi, uint32_t pipe);
 int stm_isp_set_scaler(omv_csi_t *csi, uint32_t pipe);
+// Scale the full sensor view to an explicit output size; dimensions are nonzero pixels.
+int stm_isp_set_scaler_output(omv_csi_t *csi, uint32_t pipe,
+                              uint16_t output_width_px, uint16_t output_height_px);
 #endif
 
 #endif // __STM_ISP_H__

@@ -71,7 +71,6 @@ export OBJDUMP := $(Q)arm-none-eabi-objdump
 export PYTHON  := $(Q)python3
 export MKDIR   := $(Q)mkdir
 export ECHO    := $(Q)@echo
-export MAKE    := $(Q)make
 export CAT     := $(Q)cat
 export MKROMFS := mkromfs.py
 export GENLINK := gen_linker.py

@@ -97,7 +97,7 @@ LDSCRIPT_FLAGS += -DOMV_RAMFUNC_INC="$(foreach obj,$(OMV_RAMFUNC_OBJS),*$(obj)(.
 endif
 
 
-OMV_CFLAGS += -I$(TOP_DIR)
+OMV_CFLAGS += -I$(TOP_DIR)/
 OMV_CFLAGS += -I$(TOP_DIR)/modules
 OMV_CFLAGS += -I$(TOP_DIR)/$(LIBPDM_DIR)
 OMV_CFLAGS += -I$(TOP_DIR)/$(NEMA_DIR)/include

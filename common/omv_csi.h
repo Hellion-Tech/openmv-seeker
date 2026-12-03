@@ -434,6 +434,25 @@ int omv_csi_init();
 // Implemented by ports to set the default CSI ops.
 int omv_csi_ops_init(omv_csi_t *csi);
 
+#if defined(STM32N6) && defined(DCMIPP)
+typedef struct _omv_csi_pipe2_frame_t {
+    uint32_t sequence;
+    uint32_t vsync_us;
+    uint32_t completed_us;
+} omv_csi_pipe2_frame_t;
+
+// Start one asynchronous grayscale Pipe2 capture and transfer image ownership to DMA.
+int omv_csi_snapshot_pipe2_begin(omv_csi_t *csi, image_t *image);
+// Finish a Pipe2 capture and return buffer ownership plus ISR-latched frame timestamps.
+int omv_csi_snapshot_pipe2_finish(omv_csi_t *csi, omv_csi_pipe2_frame_t *frame, bool blocking);
+// Return true when the current Pipe2 capture is complete and its buffer is CPU-owned.
+bool omv_csi_snapshot_pipe2_ready();
+// Abort the current Pipe2 capture and return its buffer to the caller.
+void omv_csi_snapshot_pipe2_abort(omv_csi_t *csi);
+// Capture one synchronous grayscale Pipe2 image; image dimensions and storage must be valid and mutable.
+int omv_csi_snapshot_pipe2(omv_csi_t *csi, image_t *image);
+#endif
+
 // Return CSI instance.
 // If id == -1, return the main csi, otherwise look up csi by chip-id.
 omv_csi_t *omv_csi_get(int id);

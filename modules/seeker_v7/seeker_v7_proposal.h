@@ -12,6 +12,9 @@ extern "C" {
 #define SEEKER_V7_MAX_SCALES 4u
 #define SEEKER_V7_MAX_CANDIDATES 16u
 #define SEEKER_V7_MAX_DIAMETER_PX 31u
+#define SEEKER_V7_GRID_BLOCK_SIZE_PX 8u
+#define SEEKER_V7_GRID_MIN_BLOCK_SIZE_PX 2u
+#define SEEKER_V7_GRID_MAX_BLOCK_SIZE_PX 32u
 
 typedef enum {
     SEEKER_V7_OK = 0,
@@ -25,6 +28,7 @@ typedef struct {
 } seeker_v7_scale_t;
 
 typedef struct {
+    uint16_t area_size_px;
     uint16_t cell_size_px;
     uint16_t nms_radius_px;
     uint16_t noise_variance_px2;
@@ -67,6 +71,29 @@ size_t seeker_v7_proposal_workspace_bytes(
 
 /* Find native-pixel candidates; all buffers must be non-null and non-overlapping. */
 seeker_v7_status_t seeker_v7_proposal_scan(
+    const uint8_t *image,
+    uint16_t width_px,
+    uint16_t height_px,
+    size_t stride_bytes,
+    const seeker_v7_scale_t *scales,
+    uint8_t scale_count,
+    const seeker_v7_config_t *config,
+    void *workspace,
+    size_t workspace_bytes,
+    seeker_v7_candidate_t *candidates,
+    uint8_t candidate_capacity,
+    seeker_v7_metrics_t *metrics);
+
+/* Return workspace for a 2/4/8/16/32 response grid; dimensions must align. */
+size_t seeker_v7_grid_workspace_bytes(
+    uint16_t width_px,
+    uint16_t height_px,
+    const seeker_v7_scale_t *scales,
+    uint8_t scale_count,
+    const seeker_v7_config_t *config);
+
+/* Find candidates through a locally normalized 2/4/8/16/32 response grid. */
+seeker_v7_status_t seeker_v7_grid_scan(
     const uint8_t *image,
     uint16_t width_px,
     uint16_t height_px,

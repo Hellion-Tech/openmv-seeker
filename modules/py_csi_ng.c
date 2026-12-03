@@ -67,6 +67,9 @@ typedef struct _py_csi_obj_t {
     void *raw;
     mp_obj_t vsync_cb;
     mp_obj_t frame_cb;
+    #if defined(STM32N6) && defined(DCMIPP)
+    mp_obj_t pipe2_image;
+    #endif
 } py_csi_obj_t;
 
 const mp_obj_type_t py_csi_type;
@@ -124,6 +127,10 @@ static mp_obj_t py_csi_deinit(mp_obj_t self_in) {
 
     // Abort any ongoing capture.
     omv_csi_abort(self->csi, true, false);
+    #if defined(STM32N6) && defined(DCMIPP)
+    omv_csi_snapshot_pipe2_abort(self->csi);
+    self->pipe2_image = mp_const_none;
+    #endif
 
     // Free the framebuffer for auxiliary sensors.
     if (self->csi->auxiliary) {
@@ -261,6 +268,79 @@ static mp_obj_t py_csi_snapshot(size_t n_args, const mp_obj_t *pos_args, mp_map_
     }
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_csi_snapshot_obj, 1, py_csi_snapshot);
+
+#if defined(STM32N6) && defined(DCMIPP)
+static mp_obj_t py_csi_snapshot_pipe2(mp_obj_t self_in, mp_obj_t image_in) {
+    py_csi_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    image_t *image = py_helper_arg_to_image(
+        image_in, ARG_IMAGE_MUTABLE | ARG_IMAGE_UNCOMPRESSED | ARG_IMAGE_GRAYSCALE);
+    int error = omv_csi_snapshot_pipe2(self->csi, image);
+
+    if (error != 0) {
+        omv_csi_raise_error(error);
+    }
+    return image_in;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(py_csi_snapshot_pipe2_obj, py_csi_snapshot_pipe2);
+
+static mp_obj_t py_csi_snapshot_pipe2_begin(mp_obj_t self_in, mp_obj_t image_in) {
+    py_csi_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    image_t *image = py_helper_arg_to_image(
+        image_in, ARG_IMAGE_MUTABLE | ARG_IMAGE_UNCOMPRESSED | ARG_IMAGE_GRAYSCALE);
+    int error = omv_csi_snapshot_pipe2_begin(self->csi, image);
+
+    if (error != 0) {
+        omv_csi_raise_error(error);
+    }
+    self->pipe2_image = image_in;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(py_csi_snapshot_pipe2_begin_obj, py_csi_snapshot_pipe2_begin);
+
+static mp_obj_t py_csi_snapshot_pipe2_ready(mp_obj_t self_in) {
+    return mp_obj_new_bool(omv_csi_snapshot_pipe2_ready());
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_csi_snapshot_pipe2_ready_obj, py_csi_snapshot_pipe2_ready);
+
+static mp_obj_t py_csi_snapshot_pipe2_finish(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_blocking };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_blocking, MP_ARG_BOOL | MP_ARG_KW_ONLY, {.u_bool = true} },
+    };
+    py_csi_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
+                     MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+    omv_csi_pipe2_frame_t frame;
+    int error = omv_csi_snapshot_pipe2_finish(self->csi, &frame, args[ARG_blocking].u_bool);
+
+    if ((error == OMV_CSI_ERROR_WOULD_BLOCK) && !args[ARG_blocking].u_bool) {
+        return mp_const_none;
+    }
+    if (error != 0) {
+        self->pipe2_image = mp_const_none;
+        omv_csi_raise_error(error);
+    }
+
+    mp_obj_t tuple[4] = {
+        self->pipe2_image,
+        mp_obj_new_int_from_uint(frame.sequence),
+        mp_obj_new_int_from_uint(frame.vsync_us),
+        mp_obj_new_int_from_uint(frame.completed_us),
+    };
+    self->pipe2_image = mp_const_none;
+    return mp_obj_new_tuple(MP_ARRAY_SIZE(tuple), tuple);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_csi_snapshot_pipe2_finish_obj, 1, py_csi_snapshot_pipe2_finish);
+
+static mp_obj_t py_csi_snapshot_pipe2_abort(mp_obj_t self_in) {
+    py_csi_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    omv_csi_snapshot_pipe2_abort(self->csi);
+    self->pipe2_image = mp_const_none;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_csi_snapshot_pipe2_abort_obj, py_csi_snapshot_pipe2_abort);
+#endif
 
 static mp_obj_t py_csi_width(mp_obj_t self_in) {
     py_csi_obj_t *self = MP_OBJ_TO_PTR(self_in);
@@ -1370,6 +1450,9 @@ mp_obj_t py_csi_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, 
     self->csi = csi;
     self->frame_cb = mp_const_none;
     self->vsync_cb = mp_const_none;
+    #if defined(STM32N6) && defined(DCMIPP)
+    self->pipe2_image = mp_const_none;
+    #endif
     csi->disable_delays = !args[ARG_delays].u_bool;
     csi->disable_full_flush = !args[ARG_fflush].u_bool;
 
@@ -1434,6 +1517,13 @@ static const mp_rom_map_elem_t py_csi_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_sleep),               MP_ROM_PTR(&py_csi_sleep_obj) },
     { MP_ROM_QSTR(MP_QSTR_flush),               MP_ROM_PTR(&py_csi_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_snapshot),            MP_ROM_PTR(&py_csi_snapshot_obj) },
+    #if defined(STM32N6) && defined(DCMIPP)
+    { MP_ROM_QSTR(MP_QSTR_snapshot_pipe2),      MP_ROM_PTR(&py_csi_snapshot_pipe2_obj) },
+    { MP_ROM_QSTR(MP_QSTR_snapshot_pipe2_begin), MP_ROM_PTR(&py_csi_snapshot_pipe2_begin_obj) },
+    { MP_ROM_QSTR(MP_QSTR_snapshot_pipe2_ready), MP_ROM_PTR(&py_csi_snapshot_pipe2_ready_obj) },
+    { MP_ROM_QSTR(MP_QSTR_snapshot_pipe2_finish), MP_ROM_PTR(&py_csi_snapshot_pipe2_finish_obj) },
+    { MP_ROM_QSTR(MP_QSTR_snapshot_pipe2_abort), MP_ROM_PTR(&py_csi_snapshot_pipe2_abort_obj) },
+    #endif
     { MP_ROM_QSTR(MP_QSTR_width),               MP_ROM_PTR(&py_csi_width_obj) },
     { MP_ROM_QSTR(MP_QSTR_height),              MP_ROM_PTR(&py_csi_height_obj) },
     { MP_ROM_QSTR(MP_QSTR_cid),                 MP_ROM_PTR(&py_csi_cid_obj) },
